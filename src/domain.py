@@ -283,6 +283,28 @@ def _get_parent_domain_of(
     return domain if return_self else None
 
 
+def _get_chain_of_parent_domains(domain: str) -> list[str]:
+    """
+    Return the list of registered domains covering the given domain
+    (including the domain itself if it is registered), from the closest
+    one to the topest one.
+
+    For instance, assuming "example.org" and "apps.example.org" are both
+    registered, the chain for "foo.apps.example.org" is
+    ["apps.example.org", "example.org"]
+    """
+    domains = _get_domains()
+
+    chain = []
+    domain_ = domain
+    while True:
+        if domain_ in domains:
+            chain.append(domain_)
+        if "." not in domain_:
+            return chain
+        domain_ = domain_.split(".", 1)[1]
+
+
 @is_unit_operation(exclude=["dyndns_recovery_password"])
 def domain_add(
     operation_logger: "OperationLogger",

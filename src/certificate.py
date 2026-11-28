@@ -81,7 +81,7 @@ def certificate_status(
 
     from .domain import (
         _assert_domain_exists,
-        _get_parent_domain_of,
+        _get_chain_of_parent_domains,
         domain_list,
     )
 
@@ -112,15 +112,22 @@ def certificate_status(
                 else:
                     status["ACME_eligible"] = False
 
-            # Check if a wildcard is setup for the ipv4/ipv6 A/AAAA records on the topest domain
-            parent_domain = _get_parent_domain_of(domain, return_self=True, topest=True)
-            dns_extra = Diagnoser.get_cached_report(
-                "dnsrecords", item={"domain": parent_domain, "category": "extra"}
-            ).get("data", {})
-            has_wildcards = [
-                v == "OK" for k, v in dns_extra.items() if k.startswith("A")
-            ]
-            status["has_wildcards"] = len(has_wildcards) > 0 and all(has_wildcards)
+            # The wildcard covering a domain can live on any registered
+            # parent: each domain's wildcard is diagnosed on its own report
+            has_wildcards = False
+            for parent_domain in _get_chain_of_parent_domains(domain):
+                dns_extra = Diagnoser.get_cached_report(
+                    "dnsrecords",
+                    item={"domain": parent_domain, "category": "extra"},
+                    warn_if_no_cache=False,
+                ).get("data", {})
+                wildcard_checks = [
+                    v == "OK" for k, v in dns_extra.items() if k.startswith("A")
+                ]
+                if wildcard_checks:
+                    has_wildcards = all(wildcard_checks)
+                    break
+            status["has_wildcards"] = has_wildcards
 
         del status["domain"]
         certificates[domain] = status
@@ -791,8 +798,8 @@ def _backup_current_cert(domain):
 
 
 def _check_domain_is_ready_for_ACME(domain):
-    from .dns import _get_dns_zone_for_domain
-    from .domain import _get_parent_domain_of
+    from .dns import _get_dns_zone_for_domain, _get_relative_name_for_dns_zone
+    from .domain import _get_chain_of_parent_domains
     from .utils.dns import is_yunohost_dyndns_domain
 
     httpreachable = (
@@ -802,42 +809,61 @@ def _check_domain_is_ready_for_ACME(domain):
         or {}
     )
 
-    parent_domain = _get_parent_domain_of(domain, return_self=True, topest=True)
-
-    dnsrecords = (
-        Diagnoser.get_cached_report(
-            "dnsrecords",
-            item={"domain": parent_domain, "category": "basic"},
-            warn_if_no_cache=False,
-        )
-        or {}
-    )
-
     base_dns_zone = _get_dns_zone_for_domain(domain)
     record_name = (
         domain.replace(f".{base_dns_zone}", "") if domain != base_dns_zone else "@"
     )
 
-    # Stupid edge case for subdomains of ynh dyndns domains ...
-    # ... related to the fact that we don't actually check subdomains for
-    # dyndns domains because we assume that there's already the wildcard doing
-    # the job, hence no "A:foobar" ... Instead, just check that the parent domain
-    # is correctly configured.
-    if is_yunohost_dyndns_domain(parent_domain):
-        record_name = "@"
+    A_record_status = None
+    AAAA_record_status = None
+    diagnosed_something = False
 
-    A_record_status = dnsrecords.get("data", {}).get(f"A:{record_name}")
-    AAAA_record_status = dnsrecords.get("data", {}).get(f"AAAA:{record_name}")
+    # Closest parent first: the wildcard covering this domain may be
+    # configured on an intermediate domain rather than the topest one
+    for parent_domain in _get_chain_of_parent_domains(domain):
+        data = (
+            Diagnoser.get_cached_report(
+                "dnsrecords",
+                item={"domain": parent_domain, "category": "basic"},
+                warn_if_no_cache=False,
+            )
+            or {}
+        ).get("data", {})
+        diagnosed_something = diagnosed_something or bool(data)
 
-    # Fallback to wildcard in case no result yet for the DNS name?
-    if not A_record_status:
-        A_record_status = dnsrecords.get("data", {}).get("A:*")
-    if not AAAA_record_status:
-        AAAA_record_status = dnsrecords.get("data", {}).get("AAAA:*")
+        # Stupid edge case for subdomains of ynh dyndns domains ...
+        # ... related to the fact that we don't actually check subdomains for
+        # dyndns domains because we assume that there's already the wildcard doing
+        # the job, hence no "A:foobar" ... Instead, just check that the parent domain
+        # is correctly configured.
+        name = "@" if is_yunohost_dyndns_domain(parent_domain) else record_name
+
+        A_record_status = data.get(f"A:{name}")
+        AAAA_record_status = data.get(f"AAAA:{name}")
+
+        # Fallback to this parent's own wildcard ("A:*.apps" for
+        # apps.example.org) for domains not in the report yet
+        suffix = _get_relative_name_for_dns_zone(parent_domain, base_dns_zone)
+        suffix = "" if suffix == "@" else f".{suffix}"
+        extra_data = (
+            Diagnoser.get_cached_report(
+                "dnsrecords",
+                item={"domain": parent_domain, "category": "extra"},
+                warn_if_no_cache=False,
+            )
+            or {}
+        ).get("data", {})
+        if not A_record_status:
+            A_record_status = extra_data.get(f"A:*{suffix}")
+        if not AAAA_record_status:
+            AAAA_record_status = extra_data.get(f"AAAA:*{suffix}")
+
+        if A_record_status or AAAA_record_status:
+            break
 
     if (
         not httpreachable
-        or not dnsrecords.get("data")
+        or not diagnosed_something
         or (A_record_status, AAAA_record_status) == (None, None)
     ):
         raise YunohostValidationError(
