@@ -1906,6 +1906,94 @@ out.close()
 print("PROGRESS 100 done", flush=True)
 """
 
+_ARCHIVE_READER_SCRIPT = """
+import json, os, sys, tarfile
+
+conf = json.load(open(sys.argv[1]))
+total = max(int(conf.get("total", 0)), 0)
+state = {"done": 0, "emitted": 0}
+
+def emit(name=""):
+    if total <= 0:
+        return
+    if state["done"] - state["emitted"] >= 100 * 1024 * 1024:
+        state["emitted"] = state["done"]
+        print("PROGRESS %d %s" % (min(state["done"] * 100 // total, 99), name),
+              flush=True)
+
+try:
+    tar = tarfile.open(
+        conf["archive"], "r:gz" if conf["archive"].endswith(".gz") else "r"
+    )
+except Exception:
+    sys.exit(2)
+
+try:
+    names = tar.getnames()
+except (IOError, EOFError, tarfile.ReadError) as e:
+    print("CORRUPT %s" % str(e).replace("\\n", " "))
+    sys.exit(3)
+
+if "info.json" in names:
+    leading_dot, info_src = "", "info.json"
+elif "./info.json" in names:
+    leading_dot, info_src = "./", "./info.json"
+else:
+    tar.close()
+    sys.exit(4)
+
+tar.extract(info_src, path=conf["work_dir"], filter="data")
+for csv_src in ("backup.csv", "./backup.csv"):
+    if csv_src in names:
+        tar.extract(csv_src, path=conf["work_dir"], filter="data")
+        break
+
+members = tar.getmembers()
+for prefix in conf["prefixes"]:
+    for member in members:
+        if not member.name.startswith(leading_dot + prefix):
+            continue
+        tar.extract(member, path=conf["work_dir"], filter="tar")
+        if member.isfile():
+            state["done"] += member.size
+            emit(os.path.basename(member.name))
+tar.close()
+print("PROGRESS 100 done", flush=True)
+"""
+
+
+def _run_child_with_progress(script, manifest):
+    """
+    Run one of the archive helper scripts above in a child process,
+    relaying its progress reports as bar lines in the operation log
+    (same format as the apt progress). Returns (returncode, extra_lines).
+    """
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+        manifest_path = f.name
+        json.dump(manifest, f)
+    try:
+        child = subprocess.Popen(
+            [sys.executable, "-c", script, manifest_path],
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        assert child.stdout is not None  # thanks to stdout=PIPE
+        details = []
+        for line in child.stdout:
+            line = line.strip()
+            if not line:
+                continue
+            if line.startswith("PROGRESS "):
+                percent, _, name = line[len("PROGRESS ") :].partition(" ")
+                done = "#" * (20 * int(percent) // 100)
+                logger.info(f"[{done}{'.' * (20 - len(done))}] > {percent}% {name}")
+            else:
+                details.append(line)
+        child.wait()
+        return child.returncode, details
+    finally:
+        os.unlink(manifest_path)
+
 
 class TarBackupMethod(BackupMethod):
     method_name = "tar"
@@ -1946,49 +2034,15 @@ class TarBackupMethod(BackupMethod):
         # archive is written (YunoHost/issues#2844). Delegate to a child
         # process instead - os.waitpid and pipe reads are green-patched, so
         # the hub keeps answering requests while the archive is being written.
-        manifest_path = ""
-        try:
-            with tempfile.NamedTemporaryFile(
-                "w", suffix=".json", delete=False
-            ) as manifest:
-                manifest_path = manifest.name
-                json.dump(
-                    {
-                        "archive": self._archive_file,
-                        "total": self.manager.size,
-                        "paths": [
-                            [path["source"], path["dest"]]
-                            for path in self.manager.paths_to_backup
-                        ],
-                    },
-                    manifest,
-                )
-            child = subprocess.Popen(
-                [sys.executable, "-c", _ARCHIVE_WRITER_SCRIPT, manifest_path],
-                stdout=subprocess.PIPE,
-                text=True,
-            )
-            # Read the child output line by line to turn its progress
-            # reports into bar lines in the operation log, similar to what
-            # the apt progress does during upgrades
-            assert child.stdout is not None  # thanks to stdout=PIPE
-            details = []
-            for line in child.stdout:
-                line = line.strip()
-                if not line:
-                    continue
-                if line.startswith("PROGRESS "):
-                    percent, _, name = line[len("PROGRESS ") :].partition(" ")
-                    done = "#" * (20 * int(percent) // 100)
-                    logger.info(f"[{done}{'.' * (20 - len(done))}] > {percent}% {name}")
-                else:
-                    details.append(line)
-            child.wait()
-            returncode = child.returncode
-            stdout = "\n".join(details)
-        finally:
-            if manifest_path:
-                os.unlink(manifest_path)
+        manifest = {
+            "archive": self._archive_file,
+            "total": self.manager.size,
+            "paths": [
+                [path["source"], path["dest"]] for path in self.manager.paths_to_backup
+            ],
+        }
+        returncode, details = _run_child_with_progress(_ARCHIVE_WRITER_SCRIPT, manifest)
+        stdout = "\n".join(details)
 
         if returncode == 2:
             logger.debug("unable to open '%s' for writing", self._archive_file)
@@ -2029,53 +2083,17 @@ class TarBackupMethod(BackupMethod):
 
         # Mount the tarball
         logger.debug(m18n.n("restore_extracting"))
-        try:
-            tar = tarfile.open(
-                self._archive_file,
-                "r:gz" if self._archive_file.endswith(".gz") else "r",
-            )
-        except Exception:
-            logger.debug(
-                "cannot open backup archive '%s'", self._archive_file, exc_info=1
-            )
-            raise YunohostError("backup_archive_open_failed")
-
-        try:
-            files_in_archive = tar.getnames()
-        except (IOError, EOFError, tarfile.ReadError) as e:
-            raise YunohostError(
-                "backup_archive_corrupted", archive=self._archive_file, error=str(e)
-            )
-
-        if "info.json" in tar.getnames():
-            leading_dot = ""
-            tar.extract("info.json", path=self.work_dir, filter="data")
-        elif "./info.json" in files_in_archive:
-            leading_dot = "./"
-            tar.extract("./info.json", path=self.work_dir, filter="data")
-        else:
-            logger.debug(
-                "unable to retrieve 'info.json' inside the archive", exc_info=1
-            )
-            tar.close()
-            raise YunohostError(
-                "backup_archive_cant_retrieve_info_json", archive=self._archive_file
-            )
-
-        if "backup.csv" in files_in_archive:
-            tar.extract("backup.csv", path=self.work_dir, filter="data")
-        elif "./backup.csv" in files_in_archive:
-            tar.extract("./backup.csv", path=self.work_dir, filter="data")
-        else:
-            # Old backup archive have no backup.csv file
-            pass
-
-        # Extract system parts backup
-        conf_extracted = False
 
         system_targets = self.manager.targets.list("system", exclude=["Skipped"])
         apps_targets = self.manager.targets.list("apps", exclude=["Skipped"])
 
+        # Compute the list of archive subdirectories to extract. The actual
+        # extraction is delegated to a child process: tarfile does its disk
+        # I/O with regular syscalls that gevent cannot preempt, so doing it
+        # here would freeze the whole web API until the archive is extracted
+        # (YunoHost/issues#2844).
+        prefixes = []
+        conf_extracted = False
         for system_part in system_targets:
             # Caution: conf_ynh_currenthost helpers put its files in
             # conf/ynh
@@ -2086,29 +2104,39 @@ class TarBackupMethod(BackupMethod):
                 conf_extracted = True
             else:
                 system_part = system_part.replace("_", "/") + "/"
-            subdir_and_files = [
-                tarinfo
-                for tarinfo in tar.getmembers()
-                if tarinfo.name.startswith(leading_dot + system_part)
-            ]
-            tar.extractall(members=subdir_and_files, path=self.work_dir, filter="tar")
-        subdir_and_files = [
-            tarinfo
-            for tarinfo in tar.getmembers()
-            if tarinfo.name.startswith(leading_dot + "hooks/restore/")
-        ]
-        tar.extractall(members=subdir_and_files, path=self.work_dir, filter="tar")
+            prefixes.append(system_part)
+        prefixes.append("hooks/restore/")
+        prefixes.extend("apps/" + app for app in apps_targets)
 
-        # Extract apps backup
-        for app in apps_targets:
-            subdir_and_files = [
-                tarinfo
-                for tarinfo in tar.getmembers()
-                if tarinfo.name.startswith(leading_dot + "apps/" + app)
-            ]
-            tar.extractall(members=subdir_and_files, path=self.work_dir, filter="tar")
-
-        tar.close()
+        total = getattr(self.manager, "info", {}).get("size", 0)
+        returncode, details = _run_child_with_progress(
+            _ARCHIVE_READER_SCRIPT,
+            {
+                "archive": self._archive_file,
+                "work_dir": self.work_dir,
+                "prefixes": prefixes,
+                "total": total,
+            },
+        )
+        if returncode == 2:
+            logger.debug("cannot open backup archive '%s'", self._archive_file)
+            raise YunohostError("backup_archive_open_failed")
+        if returncode == 3:
+            error = "\n".join(details)[len("CORRUPT ") :].strip()
+            raise YunohostError(
+                "backup_archive_corrupted", archive=self._archive_file, error=error
+            )
+        if returncode == 4:
+            logger.debug("unable to retrieve 'info.json' inside the archive")
+            raise YunohostError(
+                "backup_archive_cant_retrieve_info_json", archive=self._archive_file
+            )
+        if returncode != 0:
+            raise YunohostError(
+                "backup_archive_corrupted",
+                archive=self._archive_file,
+                error=f"extraction failed (code {returncode})",
+            )
 
     def copy(self, file, target):
         tar = tarfile.open(
