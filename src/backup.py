@@ -1848,41 +1848,51 @@ import json, os, sys, tarfile
 
 conf = json.load(open(sys.argv[1]))
 total = max(int(conf["total"]), 1)
-state = {"done": 0, "emitted": 0}
+state = {"done": 0, "emitted": 0, "name": ""}
 
-def emit(name=""):
+def emit():
     if state["done"] - state["emitted"] >= 100 * 1024 * 1024:
         state["emitted"] = state["done"]
-        print("PROGRESS %d %s" % (min(state["done"] * 100 // total, 99), name),
-              flush=True)
+        print("PROGRESS %d %s" % (min(state["done"] * 100 // total, 99),
+                                  state["name"]), flush=True)
 
-class CountedSink:
-    "Wraps the archive file to report progress while tarfile writes into it"
-
+class CountedReader:
+    # Wraps a source file to count the bytes actually added to the
+    # archive. Counting the bytes written to the archive instead would be
+    # meaningless for compressed archives, as the expected total is the
+    # uncompressed collected size.
     def __init__(self, f):
         self.f = f
 
-    def write(self, data):
-        state["done"] += len(data)
-        emit()
-        return self.f.write(data)
+    def read(self, size=-1):
+        data = self.f.read(size)
+        if data:
+            state["done"] += len(data)
+            emit()
+        return data
 
     def __getattr__(self, attr):
         return getattr(self.f, attr)
 
-out = open(conf["archive"], "wb")
+class ProgressTarFile(tarfile.TarFile):
+    def addfile(self, tarinfo, fileobj=None):
+        if fileobj is not None:
+            fileobj = CountedReader(fileobj)
+        return super().addfile(tarinfo, fileobj)
+
 try:
-    archive = tarfile.open(
-        conf["archive"],
-        "w:gz" if conf["archive"].endswith(".gz") else "w",
-        fileobj=CountedSink(out),
-    )
+    out = open(conf["archive"], "wb")
+    fileobj = out
+    if conf["archive"].endswith(".gz"):
+        import gzip
+
+        fileobj = gzip.GzipFile(mode="wb", fileobj=out)
+    archive = ProgressTarFile(conf["archive"], "w", fileobj=fileobj)
 except Exception:
-    out.close()
     sys.exit(2)
 
 for source, dest in conf["paths"]:
-    emit(os.path.basename(source))
+    state["name"] = os.path.basename(source)
     try:
         archive.add(source, arcname=dest)
     except IOError:
@@ -1891,6 +1901,7 @@ for source, dest in conf["paths"]:
         out.close()
         sys.exit(1)
 archive.close()
+fileobj.close()  # flush the gzip trailer, if any
 out.close()
 print("PROGRESS 100 done", flush=True)
 """
