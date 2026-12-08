@@ -1843,6 +1843,26 @@ class CopyBackupMethod(BackupMethod):
         shutil.copy(file, target)
 
 
+_ARCHIVE_WRITER_SCRIPT = """
+import json, sys, tarfile
+
+conf = json.load(open(sys.argv[1]))
+try:
+    archive = tarfile.open(
+        conf["archive"], "w:gz" if conf["archive"].endswith(".gz") else "w"
+    )
+except Exception:
+    sys.exit(2)
+for source, dest in conf["paths"]:
+    try:
+        archive.add(source, arcname=dest)
+    except IOError:
+        print(json.dumps({"source": source, "dest": dest}))
+        sys.exit(1)
+archive.close()
+"""
+
+
 class TarBackupMethod(BackupMethod):
     method_name = "tar"
 
@@ -1877,37 +1897,54 @@ class TarBackupMethod(BackupMethod):
         # Check free space in output
         self._check_is_enough_free_space()
 
-        # Open archive file for writing
+        # tarfile does its disk I/O with regular syscalls that gevent cannot
+        # preempt: running it here would freeze the whole web API until the
+        # archive is written (YunoHost/issues#2844). Delegate to a child
+        # process instead - os.waitpid is green-patched, so the hub keeps
+        # answering requests while the archive is being written.
+        manifest_path = ""
         try:
-            tar = tarfile.open(
-                self._archive_file,
-                "w:gz" if self._archive_file.endswith(".gz") else "w",
+            with tempfile.NamedTemporaryFile(
+                "w", suffix=".json", delete=False
+            ) as manifest:
+                manifest_path = manifest.name
+                json.dump(
+                    {
+                        "archive": self._archive_file,
+                        "paths": [
+                            [path["source"], path["dest"]]
+                            for path in self.manager.paths_to_backup
+                        ],
+                    },
+                    manifest,
+                )
+            child = subprocess.run(
+                [sys.executable, "-c", _ARCHIVE_WRITER_SCRIPT, manifest_path],
+                capture_output=True,
+                text=True,
             )
-        except Exception:
-            logger.debug(
-                "unable to open '%s' for writing", self._archive_file, exc_info=1
-            )
-            raise YunohostError("backup_archive_open_failed")
+        finally:
+            if manifest_path:
+                os.unlink(manifest_path)
 
-        # Add files to the archive
-        try:
-            for path in self.manager.paths_to_backup:
-                # Add the "source" into the archive and transform the path into
-                # "dest"
-                tar.add(path["source"], arcname=path["dest"])
-        except IOError:
+        if child.returncode == 2:
+            logger.debug("unable to open '%s' for writing", self._archive_file)
+            raise YunohostError("backup_archive_open_failed")
+        if child.returncode != 0:
+            try:
+                failed = json.loads(child.stdout)
+            except ValueError:
+                failed = {"source": "?", "dest": "?"}
             logger.error(
                 m18n.n(
                     "backup_archive_writing_error",
-                    source=path["source"],
+                    source=failed.get("source"),
                     archive=self._archive_file,
-                    dest=path["dest"],
+                    dest=failed.get("dest"),
                 ),
                 exc_info=1,
             )
             raise YunohostError("backup_creation_failed")
-        finally:
-            tar.close()
 
         # Move info file
         shutil.copy(
