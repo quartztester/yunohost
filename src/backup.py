@@ -1169,7 +1169,7 @@ class RestoreManager:
 
         free_space = free_space_in_directory(BACKUP_PATH)
 
-        (needed_space, margin) = self._compute_needed_space()
+        needed_space, margin = self._compute_needed_space()
         if free_space >= needed_space + margin:
             return True
         elif free_space > needed_space:
@@ -1844,22 +1844,55 @@ class CopyBackupMethod(BackupMethod):
 
 
 _ARCHIVE_WRITER_SCRIPT = """
-import json, sys, tarfile
+import json, os, sys, tarfile
 
 conf = json.load(open(sys.argv[1]))
+total = max(int(conf["total"]), 1)
+state = {"done": 0, "emitted": 0}
+
+def emit(name=""):
+    if state["done"] - state["emitted"] >= 100 * 1024 * 1024:
+        state["emitted"] = state["done"]
+        print("PROGRESS %d %s" % (min(state["done"] * 100 // total, 99), name),
+              flush=True)
+
+class CountedSink:
+    "Wraps the archive file to report progress while tarfile writes into it"
+
+    def __init__(self, f):
+        self.f = f
+
+    def write(self, data):
+        state["done"] += len(data)
+        emit()
+        return self.f.write(data)
+
+    def __getattr__(self, attr):
+        return getattr(self.f, attr)
+
+out = open(conf["archive"], "wb")
 try:
     archive = tarfile.open(
-        conf["archive"], "w:gz" if conf["archive"].endswith(".gz") else "w"
+        conf["archive"],
+        "w:gz" if conf["archive"].endswith(".gz") else "w",
+        fileobj=CountedSink(out),
     )
 except Exception:
+    out.close()
     sys.exit(2)
+
 for source, dest in conf["paths"]:
+    emit(os.path.basename(source))
     try:
         archive.add(source, arcname=dest)
     except IOError:
         print(json.dumps({"source": source, "dest": dest}))
+        archive.close()
+        out.close()
         sys.exit(1)
 archive.close()
+out.close()
+print("PROGRESS 100 done", flush=True)
 """
 
 
@@ -1900,8 +1933,8 @@ class TarBackupMethod(BackupMethod):
         # tarfile does its disk I/O with regular syscalls that gevent cannot
         # preempt: running it here would freeze the whole web API until the
         # archive is written (YunoHost/issues#2844). Delegate to a child
-        # process instead - os.waitpid is green-patched, so the hub keeps
-        # answering requests while the archive is being written.
+        # process instead - os.waitpid and pipe reads are green-patched, so
+        # the hub keeps answering requests while the archive is being written.
         manifest_path = ""
         try:
             with tempfile.NamedTemporaryFile(
@@ -1911,6 +1944,7 @@ class TarBackupMethod(BackupMethod):
                 json.dump(
                     {
                         "archive": self._archive_file,
+                        "total": self.manager.size,
                         "paths": [
                             [path["source"], path["dest"]]
                             for path in self.manager.paths_to_backup
@@ -1918,21 +1952,39 @@ class TarBackupMethod(BackupMethod):
                     },
                     manifest,
                 )
-            child = subprocess.run(
+            child = subprocess.Popen(
                 [sys.executable, "-c", _ARCHIVE_WRITER_SCRIPT, manifest_path],
-                capture_output=True,
+                stdout=subprocess.PIPE,
                 text=True,
             )
+            # Read the child output line by line to turn its progress
+            # reports into bar lines in the operation log, similar to what
+            # the apt progress does during upgrades
+            assert child.stdout is not None  # thanks to stdout=PIPE
+            details = []
+            for line in child.stdout:
+                line = line.strip()
+                if not line:
+                    continue
+                if line.startswith("PROGRESS "):
+                    percent, _, name = line[len("PROGRESS ") :].partition(" ")
+                    done = "#" * (20 * int(percent) // 100)
+                    logger.info(f"[{done}{'.' * (20 - len(done))}] > {percent}% {name}")
+                else:
+                    details.append(line)
+            child.wait()
+            returncode = child.returncode
+            stdout = "\n".join(details)
         finally:
             if manifest_path:
                 os.unlink(manifest_path)
 
-        if child.returncode == 2:
+        if returncode == 2:
             logger.debug("unable to open '%s' for writing", self._archive_file)
             raise YunohostError("backup_archive_open_failed")
-        if child.returncode != 0:
+        if returncode != 0:
             try:
-                failed = json.loads(child.stdout)
+                failed = json.loads(stdout)
             except ValueError:
                 failed = {"source": "?", "dest": "?"}
             logger.error(
