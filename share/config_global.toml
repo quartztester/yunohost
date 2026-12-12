@@ -202,6 +202,29 @@ i18n = "global_settings_setting"
         default = ""
         visible = "dns_custom_resolvers_enabled"
 
+    [misc.sleep]
+        name = "Sleep schedule"
+
+        [misc.sleep.sleep_schedule_enabled]
+        type = "boolean"
+        default = false
+        ask = "Enable scheduled sleep"
+        help = "Suspend the server every day between the sleep time and the wake up time. The server is unreachable while it sleeps, and it can only wake up if the RTC alarm works."
+
+        [misc.sleep.sleep_schedule_sleep_time]
+        type = "time"
+        default = "23:00"
+        visible = "sleep_schedule_enabled"
+        ask = "Sleep time"
+        help = "Every day at this time, the server goes to sleep."
+
+        [misc.sleep.sleep_schedule_wake_time]
+        type = "time"
+        default = "07:00"
+        visible = "sleep_schedule_enabled"
+        ask = "Wake up time"
+        help = "The server wakes up at this time. If this time is before the sleep time, the server wakes up the next day."
+
     [misc.tls_passthrough]
 
         [misc.tls_passthrough.tls_passthrough_enabled]

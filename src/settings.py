@@ -173,7 +173,7 @@ class SettingsConfigPanel(ConfigPanel):
             if not option.readonly and (
                 option.optional or option.default not in {None, ""}
             ):
-                # FIXME Mypy complains about option.default not being a valid type for normalize but this should be ok
+                # FIXME Mypy complains that option.default is not a valid type for normalize but this should be ok
                 self.form[option.id] = option.normalize(option.default, option)  # type: ignore
 
         # FIXME Not sure if this is need (redact call to operation logger does it on all the instances)
@@ -483,6 +483,16 @@ def validate_tmpfs_max_size(setting_name, old_value, new_value):
                         max_advice=max_advice,
                     )
                 )
+
+
+@post_change_hook("sleep_schedule_enabled")
+@post_change_hook("sleep_schedule_sleep_time")
+@post_change_hook("sleep_schedule_wake_time")
+def reconfigure_sleep_schedule(setting_name, old_value, new_value):
+    if old_value != new_value:
+        from .sleep_schedule import apply_sleep_schedule
+
+        apply_sleep_schedule()
 
 
 @post_change_hook("tmpfs_enabled")
