@@ -27,33 +27,18 @@ from pathlib import Path
 logger = getLogger("yunohost.sleep_schedule")
 
 UNIT_DIR = Path("/etc/systemd/system")
-RECURRING_SERVICE = UNIT_DIR / "yunohost-sleep-recurring.service"
-RECURRING_TIMER = UNIT_DIR / "yunohost-sleep-recurring.timer"
-PUNCTUAL_SERVICE = UNIT_DIR / "yunohost-sleep-punctual.service"
-PUNCTUAL_TIMER = UNIT_DIR / "yunohost-sleep-punctual.timer"
+SLEEP_SERVICE = UNIT_DIR / "yunohost-sleep.service"
+SLEEP_TIMER = UNIT_DIR / "yunohost-sleep.timer"
 
-HHMM = r"([01][0-9]|2[0-3]):[0-5][0-9]"
-RECURRING_PATTERN = re.compile(rf"^{HHMM}-{HHMM}$")
-PUNCTUAL_FORMAT = "%Y-%m-%d %H:%M"
+TIME_PATTERN = re.compile(r"^([0-1]?[0-9]|2[0-3]):[0-5][0-9]$")
 
 
-def parse_recurring_window(window: str) -> tuple[str, str]:
-    window = (window or "").strip()
-    if not RECURRING_PATTERN.match(window):
-        return ("", "")
-    start, end = window.split("-")
-    return (start, end)
-
-
-def parse_punctual_window(
-    window_start: str, window_end: str
-) -> tuple[datetime | None, datetime | None]:
-    try:
-        start = datetime.strptime((window_start or "").strip(), PUNCTUAL_FORMAT)
-        end = datetime.strptime((window_end or "").strip(), PUNCTUAL_FORMAT)
-    except ValueError:
-        return (None, None)
-    return (start, end)
+def parse_time(value: object) -> str:
+    value = str(value or "").strip()
+    if not TIME_PATTERN.match(value):
+        return ""
+    hour, minute = value.split(":")
+    return f"{int(hour):02d}:{minute}"
 
 
 def next_occurrence(hhmm: str, now: datetime | None = None) -> datetime:
@@ -67,17 +52,9 @@ def next_occurrence(hhmm: str, now: datetime | None = None) -> datetime:
 
 def suspend_until_hhmm(wake_up: str) -> None:
     """Wake the machine up at the next occurrence of the given time."""
-    _wake_alarm_and_suspend(next_occurrence(wake_up))
-
-
-def suspend_until_datetime(wake_up: str) -> None:
-    """Wake the machine up at the given date and time."""
-    _wake_alarm_and_suspend(datetime.strptime(wake_up, PUNCTUAL_FORMAT))
-
-
-def _wake_alarm_and_suspend(wake_up: datetime) -> None:
+    wake_up_time = next_occurrence(wake_up)
     result = subprocess.run(
-        ["rtcwake", "-m", "mem", "-t", str(int(wake_up.timestamp()))],
+        ["rtcwake", "-m", "mem", "-t", str(int(wake_up_time.timestamp()))],
         capture_output=True,
         text=True,
     )
@@ -93,11 +70,14 @@ def _as_bool(value: object) -> bool:
     return bool(value)
 
 
-def _service_unit(description: str, wake_up: str, function: str) -> str:
-    command = f"from yunohost.sleep_schedule import {function}; {function}('{wake_up}')"
+def _service_unit(wake_up: str) -> str:
+    command = (
+        f"from yunohost.sleep_schedule import suspend_until_hhmm; "
+        f"suspend_until_hhmm('{wake_up}')"
+    )
     return (
         "[Unit]\n"
-        f"Description={description}\n"
+        f"Description=YunoHost scheduled sleep (wake up at {wake_up})\n"
         "\n"
         "[Service]\n"
         "Type=oneshot\n"
@@ -105,13 +85,13 @@ def _service_unit(description: str, wake_up: str, function: str) -> str:
     )
 
 
-def _timer_unit(description: str, on_calendar: str) -> str:
+def _timer_unit(sleep_time: str, wake_time: str) -> str:
     return (
         "[Unit]\n"
-        f"Description={description}\n"
+        f"Description=Suspend every day at {sleep_time} and wake up at {wake_time}\n"
         "\n"
         "[Timer]\n"
-        f"OnCalendar={on_calendar}\n"
+        f"OnCalendar=*-*-* {sleep_time}:00\n"
         "AccuracySec=1min\n"
         "\n"
         "[Install]\n"
@@ -138,12 +118,11 @@ def _enable_timer(timer: Path) -> None:
 
 def remove_sleep_schedule() -> None:
     removed = False
-    for timer in (RECURRING_TIMER, PUNCTUAL_TIMER):
-        if timer.exists():
-            subprocess.run(
-                ["systemctl", "disable", "--now", timer.name], capture_output=True
-            )
-    for unit in (RECURRING_SERVICE, RECURRING_TIMER, PUNCTUAL_SERVICE, PUNCTUAL_TIMER):
+    if SLEEP_TIMER.exists():
+        subprocess.run(
+            ["systemctl", "disable", "--now", SLEEP_TIMER.name], capture_output=True
+        )
+    for unit in (SLEEP_SERVICE, SLEEP_TIMER):
         if unit.exists():
             unit.unlink()
             removed = True
@@ -157,63 +136,23 @@ def apply_sleep_schedule() -> None:
     settings = settings_get()
 
     enabled = _as_bool(settings.get("sleep_schedule_enabled", False))
-    recurring_start, recurring_end = parse_recurring_window(
-        settings.get("sleep_schedule_recurring", "")
-    )
-    punctual_start, punctual_end = parse_punctual_window(
-        settings.get("sleep_schedule_punctual_start", ""),
-        settings.get("sleep_schedule_punctual_end", ""),
-    )
+    sleep_time = parse_time(settings.get("sleep_schedule_sleep_time", ""))
+    wake_time = parse_time(settings.get("sleep_schedule_wake_time", ""))
 
     remove_sleep_schedule()
 
     if not enabled:
         return
 
-    planned: dict[Path, str] = {}
-    timers: list[Path] = []
-
-    if recurring_start and recurring_end:
-        planned[RECURRING_SERVICE] = _service_unit(
-            f"YunoHost scheduled sleep (wake up at {recurring_end})",
-            recurring_end,
-            "suspend_until_hhmm",
+    if not (sleep_time and wake_time):
+        logger.warning(
+            "The sleep time or the wake up time is missing, so nothing was scheduled."
         )
-        planned[RECURRING_TIMER] = _timer_unit(
-            f"Suspend every day at {recurring_start} and wake up at {recurring_end}",
-            f"*-*-* {recurring_start}:00",
-        )
-        timers.append(RECURRING_TIMER)
-
-    if punctual_start is not None and punctual_end is not None:
-        if punctual_end <= punctual_start:
-            logger.warning(
-                "The end of the one-off window is before its start, so the window was ignored."
-            )
-        elif punctual_start <= datetime.now():
-            logger.warning(
-                "The start of the one-off window is already in the past, so the window was ignored."
-            )
-        else:
-            planned[PUNCTUAL_SERVICE] = _service_unit(
-                f"YunoHost scheduled sleep (wake up at {punctual_end.strftime(PUNCTUAL_FORMAT)})",
-                punctual_end.strftime(PUNCTUAL_FORMAT),
-                "suspend_until_datetime",
-            )
-            planned[PUNCTUAL_TIMER] = _timer_unit(
-                f"Suspend once on {punctual_start.strftime(PUNCTUAL_FORMAT)} and wake up at {punctual_end.strftime(PUNCTUAL_FORMAT)}",
-                punctual_start.strftime("%Y-%m-%d %H:%M:%S"),
-            )
-            timers.append(PUNCTUAL_TIMER)
-
-    if not timers:
-        logger.warning("No sleep window is defined, so nothing was scheduled.")
         return
 
-    for unit, content in planned.items():
-        _write_unit(unit, content)
+    _write_unit(SLEEP_SERVICE, _service_unit(wake_time))
+    _write_unit(SLEEP_TIMER, _timer_unit(sleep_time, wake_time))
     _daemon_reload()
-    for timer in timers:
-        _enable_timer(timer)
+    _enable_timer(SLEEP_TIMER)
 
     logger.success("Sleep schedule updated")

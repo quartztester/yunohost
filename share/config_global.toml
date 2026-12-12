@@ -209,37 +209,21 @@ i18n = "global_settings_setting"
         type = "boolean"
         default = false
         ask = "Enable scheduled sleep"
-        help = "Suspend the server during a scheduled window and wake it up at the end of the window. The server is unreachable while it sleeps, and it can only wake up if the RTC alarm works."
+        help = "Suspend the server every day between the sleep time and the wake up time. The server is unreachable while it sleeps, and it can only wake up if the RTC alarm works."
 
-        [misc.sleep.sleep_schedule_recurring]
-        type = "string"
-        default = ""
-        optional = true
+        [misc.sleep.sleep_schedule_sleep_time]
+        type = "time"
+        default = "23:00"
         visible = "sleep_schedule_enabled"
-        ask = "Recurring window"
-        help = "Daily window formatted as HH:MM-HH:MM, for example 23:00-07:00. The server suspends at the start and wakes up at the end."
-        pattern.regexp = '^([01][0-9]|2[0-3]):[0-5][0-9]-([01][0-9]|2[0-3]):[0-5][0-9]$'
-        pattern.error = "Use the format HH:MM-HH:MM, for example 23:00-07:00."
+        ask = "Sleep time"
+        help = "Every day at this time, the server goes to sleep."
 
-        [misc.sleep.sleep_schedule_punctual_start]
-        type = "string"
-        default = ""
-        optional = true
+        [misc.sleep.sleep_schedule_wake_time]
+        type = "time"
+        default = "07:00"
         visible = "sleep_schedule_enabled"
-        ask = "One-off window start"
-        help = "Formatted as YYYY-MM-DD HH:MM, for example 2026-12-24 23:00. The server suspends at this time."
-        pattern.regexp = '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}$'
-        pattern.error = "Use the format YYYY-MM-DD HH:MM, for example 2026-12-24 23:00."
-
-        [misc.sleep.sleep_schedule_punctual_end]
-        type = "string"
-        default = ""
-        optional = true
-        visible = "sleep_schedule_enabled"
-        ask = "One-off window end"
-        help = "Formatted as YYYY-MM-DD HH:MM, for example 2026-12-25 08:00. The server wakes up at this time."
-        pattern.regexp = '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}$'
-        pattern.error = "Use the format YYYY-MM-DD HH:MM, for example 2026-12-25 08:00."
+        ask = "Wake up time"
+        help = "The server wakes up at this time. If this time is before the sleep time, the server wakes up the next day."
 
     [misc.tls_passthrough]
 
