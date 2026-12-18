@@ -1054,9 +1054,7 @@ def domain_dns_suggest(domain: str) -> str:
     return domain_dns_suggest(domain)
 
 
-def domain_dns_push(
-    domain: str, dry_run: bool, force: bool, purge: bool
-) -> (
+def domain_dns_push(domain: str, dry_run: bool, force: bool, purge: bool) -> (
     dict[
         Literal["delete", "create", "update", "unchanged"],
         list["DNSRecord"] | list[str],
@@ -1098,6 +1096,67 @@ def _tor_enable_at_boot(unit: str) -> None:
     )
     if result.stdout.strip() != "enabled":
         raise YunohostError("domain_onion_tor_enable_failed", unit=unit)
+
+
+def _neutralize_onion_cert(domain: str) -> None:
+    """
+    YunoHost signs fresh self-signed certs with a server-wide CA whose
+    CN/O contain the main (clearnet) domain, which would leak the
+    operator's identity to any onion visitor opening the cert viewer.
+    Replace the cert with a standalone self-signed leaf referencing
+    nothing but the .onion address itself.
+    """
+    from datetime import datetime, timedelta
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name = x509.Name(
+        [
+            x509.NameAttribute(NameOID.COMMON_NAME, domain),
+            x509.NameAttribute(NameOID.ORGANIZATION_NAME, "YunoHost Self-signed"),
+        ]
+    )
+    now = datetime.utcnow()
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now)
+        .not_valid_after(now + timedelta(days=3650))
+        .add_extension(
+            x509.SubjectAlternativeName(
+                [
+                    x509.DNSName(domain),
+                    x509.DNSName(f"www.{domain}"),
+                    x509.DNSName(f"ns.{domain}"),
+                ]
+            ),
+            critical=False,
+        )
+        .sign(key, hashes.SHA256())
+    )
+
+    cert_dir = f"/etc/yunohost/certs/{domain}"
+    write_to_file(
+        f"{cert_dir}/crt.pem",
+        cert.public_bytes(serialization.Encoding.PEM).decode(),
+    )
+    write_to_file(
+        f"{cert_dir}/key.pem",
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.TraditionalOpenSSL,
+            serialization.NoEncryption(),
+        ).decode(),
+    )
+    os.chmod(f"{cert_dir}/key.pem", 0o600)
+    subprocess.run(["systemctl", "reload", "nginx"], capture_output=True)
 
 
 def domain_add_onion() -> dict:
@@ -1170,6 +1229,10 @@ def domain_add_onion() -> dict:
     onion = hostname_file.read_text().strip()
 
     domain_add(onion, ignore_dyndns=True, skip_tos=True)
+
+    # domain_add signs the self-signed cert with the server CA (CN = main
+    # clearnet domain). Swap it so the onion does not leak that identity.
+    _neutralize_onion_cert(onion)
 
     return {
         "domain": onion,
