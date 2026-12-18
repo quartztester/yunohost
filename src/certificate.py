@@ -151,6 +151,62 @@ def certificate_install(
         _certificate_install_letsencrypt(domain_list, force, no_checks)
 
 
+def _neutralize_onion_cert(domain: str) -> None:
+    from datetime import timedelta
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=KEY_SIZE)
+    name = x509.Name(
+        [
+            x509.NameAttribute(NameOID.COMMON_NAME, domain),
+            x509.NameAttribute(NameOID.ORGANIZATION_NAME, "YunoHost Self-signed"),
+        ]
+    )
+    now = datetime.now(timezone.utc)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now)
+        .not_valid_after(now + timedelta(days=3650))
+        .add_extension(
+            x509.SubjectAlternativeName(
+                [
+                    x509.DNSName(domain),
+                    x509.DNSName(f"www.{domain}"),
+                    x509.DNSName(f"ns.{domain}"),
+                ]
+            ),
+            critical=False,
+        )
+        .sign(key, hashes.SHA256())
+    )
+
+    date_tag = datetime.now(timezone.utc).strftime("%Y%m%d.%H%M%S")
+    new_folder = f"{CERT_FOLDER}{domain}-history/{date_tag}-neutral-selfsigned"
+    os.makedirs(new_folder, exist_ok=True)
+    with open(os.path.join(new_folder, "crt.pem"), "w") as f:
+        f.write(cert.public_bytes(serialization.Encoding.PEM).decode())
+    with open(os.path.join(new_folder, "key.pem"), "w") as f:
+        f.write(
+            key.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.TraditionalOpenSSL,
+                serialization.NoEncryption(),
+            ).decode()
+        )
+    _set_permissions(new_folder, "root", "root", 0o755)
+    _set_permissions(os.path.join(new_folder, "key.pem"), "root", "ssl-cert", 0o640)
+    _set_permissions(os.path.join(new_folder, "crt.pem"), "root", "ssl-cert", 0o640)
+    _enable_certificate(domain, new_folder)
+
+
 def _certificate_install_selfsigned(domain_list, force=False):
     failed_cert_install = []
     for domain in domain_list:
@@ -184,8 +240,6 @@ def _certificate_install_selfsigned(domain_list, force=False):
         operation_logger.start()
 
         if onion:
-            # Standalone self-signed cert: never signed by the server CA,
-            # whose CN/SAN would leak the clearnet identity
             _neutralize_onion_cert(domain)
             logger.success(
                 m18n.n("certmanager_cert_install_success_selfsigned", domain=domain)
