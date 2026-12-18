@@ -154,6 +154,7 @@ def certificate_install(
 def _certificate_install_selfsigned(domain_list, force=False):
     failed_cert_install = []
     for domain in domain_list:
+        onion = domain.endswith(".onion")
         operation_logger = OperationLogger(
             "selfsigned_cert_install", [("domain", domain)], args={"force": force}
         )
@@ -181,6 +182,16 @@ def _certificate_install_selfsigned(domain_list, force=False):
                 )
 
         operation_logger.start()
+
+        if onion:
+            # Standalone self-signed cert: never signed by the server CA,
+            # whose CN/SAN would leak the clearnet identity
+            _neutralize_onion_cert(domain)
+            logger.success(
+                m18n.n("certmanager_cert_install_success_selfsigned", domain=domain)
+            )
+            operation_logger.success()
+            continue
 
         # Create output folder for new certificate stuff
         os.makedirs(new_cert_folder)
