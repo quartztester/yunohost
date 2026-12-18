@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+#
+# Tor hidden service keys restore
+#
+# Counterpart of backup/22-conf_tor_hidden_service: puts the hidden service
+# directories back so previously issued .onion addresses survive a restore.
+
+# Exit hook on subcommand error or unset variable
+set -eu
+
+backup_dir="$1/conf/tor"
+
+[ -d "$backup_dir" ] || exit 0
+
+for d in "$backup_dir"/*/; do
+    [ -d "$d" ] || continue
+    name=$(basename "$d")
+    [ -f "${d}hostname" ] || continue
+    mkdir -p "/var/lib/tor/$name"
+    cp -a "${d}." "/var/lib/tor/$name/"
+    chown -R debian-tor:debian-tor "/var/lib/tor/$name"
+    chmod 700 "/var/lib/tor/$name"
+done
+
+if [ -f "$backup_dir/torrc" ]; then
+    cp -a "$backup_dir/torrc" /etc/tor/torrc
+fi
+
+systemctl restart tor@default 2>/dev/null || systemctl restart tor 2>/dev/null || true

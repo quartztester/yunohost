@@ -19,6 +19,7 @@
 #
 
 import os
+import subprocess
 import time
 from collections import OrderedDict
 from logging import getLogger
@@ -1053,9 +1054,7 @@ def domain_dns_suggest(domain: str) -> str:
     return domain_dns_suggest(domain)
 
 
-def domain_dns_push(
-    domain: str, dry_run: bool, force: bool, purge: bool
-) -> (
+def domain_dns_push(domain: str, dry_run: bool, force: bool, purge: bool) -> (
     dict[
         Literal["delete", "create", "update", "unchanged"],
         list["DNSRecord"] | list[str],
@@ -1065,3 +1064,122 @@ def domain_dns_push(
     from .dns import domain_dns_push
 
     return domain_dns_push(domain, dry_run, force, purge)
+
+
+def _tor_effective_unit() -> str:
+    result = subprocess.run(
+        ["systemctl", "list-unit-files", "--no-legend", "tor@default.service"],
+        capture_output=True,
+        text=True,
+    )
+    return "tor@default.service" if "tor@default" in result.stdout else "tor.service"
+
+
+def _tor_enable_at_boot(unit: str) -> None:
+    subprocess.run(["systemctl", "enable", unit], capture_output=True, text=True)
+    result = subprocess.run(
+        ["systemctl", "is-enabled", unit], capture_output=True, text=True
+    )
+    if result.stdout.strip() == "enabled":
+        return
+
+    wants_dir = "/etc/systemd/system/multi-user.target.wants"
+    target = f"/lib/systemd/system/{unit}"
+    link = os.path.join(wants_dir, unit)
+    if os.path.exists(target) and not os.path.islink(link):
+        os.makedirs(wants_dir, exist_ok=True)
+        os.symlink(target, link)
+        subprocess.run(["systemctl", "daemon-reload"], capture_output=True)
+
+    result = subprocess.run(
+        ["systemctl", "is-enabled", unit], capture_output=True, text=True
+    )
+    if result.stdout.strip() != "enabled":
+        raise YunohostError("domain_onion_tor_enable_failed", unit=unit)
+
+
+def domain_add_onion() -> dict:
+    """
+    Install and configure Tor, generate a v3 hidden service and add its
+    .onion address as a YunoHost domain
+
+    Returns the added domain and warnings about the resulting setup
+    """
+    torrc = Path("/etc/tor/torrc")
+    hs_dir = "/var/lib/tor/hidden_service"
+    block_start = "# START YUNOHOST HIDDEN SERVICE"
+    block_end = "# END YUNOHOST HIDDEN SERVICE"
+    block = "\n".join(
+        [
+            block_start,
+            f"HiddenServiceDir {hs_dir}",
+            "HiddenServiceVersion 3",
+            "HiddenServicePort 80 127.0.0.1:80",
+            "HiddenServicePort 443 127.0.0.1:443",
+            block_end,
+        ]
+    )
+
+    if subprocess.run(["dpkg", "-s", "tor"], capture_output=True).returncode != 0:
+        logger.info(m18n.n("domain_onion_tor_installing"))
+        env = os.environ.copy()
+        env.update({"DEBIAN_FRONTEND": "noninteractive"})
+        for command in [
+            ["apt-get", "update", "-o", "Acquire::Retries=3"],
+            [
+                "apt-get",
+                "-y",
+                "--no-remove",
+                "-o",
+                "Dpkg::Options::=--force-confdef",
+                "-o",
+                "Dpkg::Options::=--force-confold",
+                "install",
+                "tor",
+            ],
+        ]:
+            if subprocess.call(command, env=env) != 0:
+                raise YunohostError("domain_onion_tor_install_failed")
+
+    content = torrc.read_text() if torrc.exists() else ""
+    if block_start in content:
+        before = content.split(block_start)[0]
+        after = content.split(block_end, 1)[1] if block_end in content else ""
+        content = f"{before}{block}{after}"
+    else:
+        content = (
+            f"{content.rstrip()}\n\n{block}\n" if content.strip() else f"{block}\n"
+        )
+    write_to_file(str(torrc), content)
+
+    unit = _tor_effective_unit()
+    _tor_enable_at_boot(unit)
+    if subprocess.run(["systemctl", "restart", unit]).returncode != 0:
+        raise YunohostError("domain_onion_tor_restart_failed", unit=unit)
+
+    hostname_file = Path(hs_dir) / "hostname"
+    for _ in range(120):
+        if hostname_file.is_file():
+            break
+        time.sleep(1)
+    else:
+        raise YunohostError("domain_onion_hostname_timeout", unit=unit)
+
+    onion = hostname_file.read_text().strip()
+
+    domain_add(onion, ignore_dyndns=True, skip_tos=True)
+
+    # domain_add signs the self-signed cert with the server CA (CN = main
+    # clearnet domain). Swap it so the onion does not leak that identity.
+    from .certificate import _neutralize_onion_cert
+
+    _neutralize_onion_cert(onion)
+
+    return {
+        "domain": onion,
+        "warnings": [
+            m18n.n("domain_onion_warning_selfsigned"),
+            m18n.n("domain_onion_warning_backup", dir=hs_dir),
+            m18n.n("domain_onion_warning_correlation"),
+        ],
+    }
