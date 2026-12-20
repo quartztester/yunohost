@@ -20,7 +20,7 @@
 
 import logging
 from pathlib import Path
-from typing import Any, Union
+from typing import Any
 
 import ldap
 
@@ -44,9 +44,9 @@ PORTAL_SETTINGS_DIR = "/etc/yunohost/portal"
 def _get_user_infos(
     user_attrs: list[str],
 ) -> tuple[str, str, dict[str, Any]]:
-    from bottle import request
-    domain = request.get_header("host")
-    username = request.get_header("Ynh-User")
+    auth = Auth().get_session_cookie()
+    username = auth["user"]
+    domain = auth["host"]
     result = _get_ldap_interface().search("ou=users", f"uid={username}", user_attrs)
     if not result:
         raise YunohostValidationError("user_unknown", user=username)
@@ -55,7 +55,7 @@ def _get_user_infos(
 
 
 def _get_portal_settings(
-    domain: Union[str, None] = None, username: Union[str, None] = None
+    domain: str | None = None, username: str | None = None
 ) -> dict[str, Any]:
     """
     Returns domain's portal settings which are a combo of domain's portal config panel options
@@ -134,11 +134,11 @@ def portal_public():
     Get public settings
     If the portal is set as public, it will include the list of public apps
     """
-    from bottle import request
-
     portal_settings = _get_portal_settings()
 
-    if not request.get_header("Ynh-User"):
+    try:
+        Auth().get_session_cookie()
+    except Exception:
         if "portal_user_intro" in portal_settings:
             del portal_settings["portal_user_intro"]
 
@@ -193,12 +193,12 @@ def portal_me():
 
 
 def portal_update(
-    fullname: Union[str, None] = None,
-    mail: Union[str, None] = None,
-    mailforward: Union[list[str], None] = None,
-    mailalias: Union[list[str], None] = None,
-    currentpassword: Union[str, None] = None,
-    newpassword: Union[str, None] = None,
+    fullname: str | None = None,
+    mail: str | None = None,
+    mailforward: list[str] | None = None,
+    mailalias: list[str] | None = None,
+    currentpassword: str | None = None,
+    newpassword: str | None = None,
 ):
     from .domain import domain_list
 
@@ -325,17 +325,13 @@ def portal_update(
 
     # Check that current password is valid
     # To be able to edit the user info, an authenticated ldap session is needed
-    if newpassword or currentpassword:
-        # When setting the password, check the user provided the valid current password
-        try:
-            ldap_interface = LDAPInterface(username, currentpassword)
-        except ldap.INVALID_CREDENTIALS:
-            raise YunohostValidationError("invalid_password", path="currentpassword")
-    else:
-        # Otherwise we use the encrypted password stored in the cookie
-        # As now with Authelia we don't store any more the user password at any place, so we need request the user
-        # password to edit the user informations
+    if not currentpassword:
         raise YunohostValidationError("must_provide_password_to_edit_user_profile")
+
+    try:
+        ldap_interface = LDAPInterface(username, currentpassword)
+    except ldap.INVALID_CREDENTIALS:
+        raise YunohostValidationError("invalid_password", path="currentpassword")
 
     try:
         ldap_interface.update(f"uid={username},ou=users", new_attr_dict)

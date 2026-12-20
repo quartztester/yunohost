@@ -24,9 +24,10 @@ import pwd
 import re
 import subprocess
 import time
+from collections.abc import Callable
 from importlib import import_module
 from logging import getLogger
-from typing import TYPE_CHECKING, Any, Callable, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from moulinette import Moulinette, m18n
 from packaging import version
@@ -62,6 +63,13 @@ else:
 
 def tools_versions() -> dict[str, dict[str, str]]:
     return ynh_packages_version()
+
+
+def tools_authelia_conf() -> None:
+    from .app import app_ssowatconf
+
+    app_ssowatconf()
+    logger.success(m18n.n("authelia_conf_generated"))
 
 
 def tools_rootpw(new_password: str, check_strength: bool = True) -> None:

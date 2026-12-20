@@ -8,7 +8,9 @@ server {
     listen [::]:80;
     server_name {{ domain }};
 
+    {%- if use_authelia != "True" %}
     access_by_lua_file /usr/share/ssowat/access.lua;
+    {%- endif %}
 
     include /etc/nginx/conf.d/acme-challenge.conf.inc;
 
@@ -69,13 +71,27 @@ server {
     }
     {%- endif %}
 
+    {%- if use_authelia == "True" %}
+    include /etc/nginx/conf.d/authelia.conf.inc;
+
+    auth_request /internal/authelia/authz;
+    auth_request_set $authelia_user $upstream_http_remote_user;
+    auth_request_set $authelia_name $upstream_http_remote_name;
+    auth_request_set $authelia_groups $upstream_http_remote_groups;
+    auth_request_set $authelia_redirection_url $upstream_http_location;
+    error_page 401 =302 $authelia_redirection_url;
+    {%- else %}
     access_by_lua_file /usr/share/ssowat/access.lua;
+    {%- endif %}
 
     include /etc/nginx/conf.d/{{ domain }}.d/*.conf;
 
     include /etc/nginx/conf.d/yunohost_sso.conf.inc;
     include /etc/nginx/conf.d/yunohost_admin.conf.inc;
     include /etc/nginx/conf.d/yunohost_api.conf.inc;
+    {%- if use_authelia == "True" %}
+    include /etc/nginx/conf.d/authelia_portalapi.conf.inc;
+    {%- endif %}
     include /etc/nginx/conf.d/yunohost_http_errors.conf.inc;
 
     access_log /var/log/nginx/{{ domain }}-access.log;

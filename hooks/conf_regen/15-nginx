@@ -38,6 +38,8 @@ do_base_regen() {
     cp ssowat.conf "$nginx_conf_dir"
     cp yunohost_http_errors.conf.inc "$nginx_conf_dir"
     cp yunohost_sso.conf.inc "$nginx_conf_dir"
+    cp authelia.conf.inc "$nginx_conf_dir"
+    cp authelia_portalapi.conf.inc "$nginx_conf_dir"
     cp proxy_params_with_auth "$nginx_dir"
     cp proxy_params_no_auth "$nginx_dir"
     cp fastcgi_params_with_auth "$nginx_dir"
@@ -94,6 +96,11 @@ do_pre_regen() {
     export compatibility="$(jq -r '.nginx_compatibility' <<< "$YNH_SETTINGS" | int_to_bool)"
     export experimental="$(jq -r '.security_experimental_enabled' <<< "$YNH_SETTINGS" | int_to_bool)"
     export tls_passthrough_enabled="$(jq -r '.tls_passthrough_enabled' <<< "$YNH_SETTINGS" | int_to_bool)"
+    if [[ -e /etc/yunohost/use_authelia ]]; then
+        export use_authelia="True"
+    else
+        export use_authelia="False"
+    fi
     export tls_passthrough_list="$(jq -r '.tls_passthrough_list' <<< "$YNH_SETTINGS" | int_to_bool)"
 
     do_base_regen "${pending_dir}"

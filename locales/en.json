@@ -114,6 +114,8 @@
     "ask_new_path": "New path",
     "ask_password": "Password",
     "ask_user_domain": "Domain to use for the user's email address",
+    "authelia_conf_generated": "Authelia configuration regenerated.",
+    "authelia_not_installed": "The Authelia integration is enabled but Authelia does not appear to be installed (/etc/authelia does not exist). Install the authelia package or remove the /etc/yunohost/use_authelia flag file.",
     "automatic_task": "Automatic task",
     "backup_abstract_method": "This backup method has yet to be implemented",
     "backup_actually_backuping": "Creating a backup archive from the collected files…",
