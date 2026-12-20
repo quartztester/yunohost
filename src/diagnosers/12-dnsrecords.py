@@ -67,7 +67,9 @@ class MyDiagnoser(Diagnoser):  # type: ignore
         # Check if a domain buy by the user will expire soon
         psl = PublicSuffixList()
         domains_from_registrar = [
-            psl.get_public_suffix(domain) for domain in major_domains
+            psl.get_public_suffix(domain)
+            for domain in major_domains
+            if not is_special_use_tld(domain)
         ]
         domains_from_registrar = [
             domain

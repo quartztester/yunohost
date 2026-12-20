@@ -19,6 +19,8 @@
 #
 
 import os
+import re
+import subprocess
 import time
 from collections import OrderedDict
 from logging import getLogger
@@ -584,6 +586,9 @@ def domain_remove(
             f"/etc/nginx/conf.d/{domain}.conf", new_conf=None, save=True
         )
 
+    if domain.endswith(".onion"):
+        _tor_remove_hidden_service(domain)
+
     regen_conf(names=["nginx", "dnsmasq", "postfix", "mdns", "opendkim"])
     app_ssowatconf()
 
@@ -1065,3 +1070,220 @@ def domain_dns_push(
     from .dns import domain_dns_push
 
     return domain_dns_push(domain, dry_run, force, purge)
+
+
+_TOR_BLOCK_START = "# START YUNOHOST HIDDEN SERVICE"
+_TOR_BLOCK_END = "# END YUNOHOST HIDDEN SERVICE"
+_TOR_HS_BASE = Path("/var/lib/tor/hidden_service")
+
+
+def _tor_block_spans(content: str) -> list[tuple[int, int]]:
+    spans = []
+    start = 0
+    while True:
+        i = content.find(_TOR_BLOCK_START, start)
+        if i == -1:
+            return spans
+        j = content.find(_TOR_BLOCK_END, i)
+        if j == -1:
+            return spans
+        j += len(_TOR_BLOCK_END)
+        spans.append((i, j))
+        start = j
+
+
+def _tor_block_span(content: str, hs_dir: str) -> tuple[int, int] | None:
+    return next(
+        (
+            span
+            for span in _tor_block_spans(content)
+            if f"HiddenServiceDir {hs_dir}" in content[span[0] : span[1]]
+        ),
+        None,
+    )
+
+
+def _tor_free_hs_dir(domains: list[str]) -> Path:
+    hs_dir = _TOR_HS_BASE
+    n = 1
+    while True:
+        hostname_file = hs_dir / "hostname"
+        if not hostname_file.is_file():
+            return hs_dir
+        if hostname_file.read_text().strip() not in domains:
+            return hs_dir
+        n += 1
+        hs_dir = Path(f"{_TOR_HS_BASE}-{n}")
+
+
+def _tor_effective_unit() -> str:
+    result = subprocess.run(
+        ["systemctl", "list-unit-files", "--no-legend", "tor@default.service"],
+        capture_output=True,
+        text=True,
+    )
+    return "tor@default.service" if "tor@default" in result.stdout else "tor.service"
+
+
+def _tor_enable_at_boot(unit: str) -> None:
+    subprocess.run(["systemctl", "enable", unit], capture_output=True, text=True)
+    result = subprocess.run(
+        ["systemctl", "is-enabled", unit], capture_output=True, text=True
+    )
+    if result.stdout.strip() == "enabled":
+        return
+
+    wants_dir = "/etc/systemd/system/multi-user.target.wants"
+    target = f"/lib/systemd/system/{unit}"
+    link = os.path.join(wants_dir, unit)
+    if os.path.exists(target) and not os.path.islink(link):
+        os.makedirs(wants_dir, exist_ok=True)
+        os.symlink(target, link)
+        subprocess.run(["systemctl", "daemon-reload"], capture_output=True)
+
+    result = subprocess.run(
+        ["systemctl", "is-enabled", unit], capture_output=True, text=True
+    )
+    if result.stdout.strip() != "enabled":
+        raise YunohostError("domain_onion_tor_enable_failed", unit=unit)
+
+
+def _tor_remove_hidden_service(domain: str) -> None:
+    torrc = Path("/etc/tor/torrc")
+    if not torrc.is_file():
+        return
+    content = torrc.read_text()
+
+    matched_span = None
+    matched_dir = None
+    dead_dirs = []
+    for hs_dir in sorted(Path("/var/lib/tor").glob(f"{_TOR_HS_BASE.name}*")):
+        span = _tor_block_span(content, str(hs_dir))
+        if span is None:
+            continue
+        hostname_file = hs_dir / "hostname"
+        if not hostname_file.is_file():
+            dead_dirs.append((hs_dir, span))
+        elif hostname_file.read_text().strip() == domain:
+            matched_span = span
+            matched_dir = hs_dir
+
+    spans = [span for _, span in dead_dirs]
+    if matched_span is not None:
+        spans.append(matched_span)
+    if not spans:
+        return
+
+    if matched_span is not None:
+        logger.warning(m18n.n("domain_onion_removed", domain=domain))
+
+    for i, j in sorted(spans, reverse=True):
+        content = content[:i] + content[j:]
+    content = re.sub(r"\n{3,}", "\n\n", content).strip() + "\n"
+    write_to_file(str(torrc), content)
+
+    for hs_dir, _ in dead_dirs:
+        rm(str(hs_dir), force=True, recursive=True)
+    if matched_dir is not None:
+        rm(str(matched_dir), force=True, recursive=True)
+
+    unit = _tor_effective_unit()
+    if subprocess.run(["systemctl", "restart", unit]).returncode != 0:
+        raise YunohostError("domain_onion_tor_restart_failed", unit=unit)
+
+
+@is_unit_operation()
+def domain_add_onion(operation_logger: "OperationLogger") -> dict:
+    """
+    Install and configure Tor, generate a v3 hidden service and add its
+    .onion address as a YunoHost domain
+
+    Returns the added domain and warnings about the resulting setup
+    """
+    operation_logger.start()
+
+    torrc = Path("/etc/tor/torrc")
+    hs_dir = str(_tor_free_hs_dir(domain_list()["domains"]))
+    hostname_file = Path(hs_dir) / "hostname"
+
+    block = "\n".join(
+        [
+            _TOR_BLOCK_START,
+            f"HiddenServiceDir {hs_dir}",
+            "HiddenServiceVersion 3",
+            "HiddenServicePort 80 127.0.0.1:80",
+            "HiddenServicePort 443 127.0.0.1:443",
+            _TOR_BLOCK_END,
+        ]
+    )
+
+    if subprocess.run(["dpkg", "-s", "tor"], capture_output=True).returncode != 0:
+        logger.info(m18n.n("domain_onion_tor_installing"))
+        env = os.environ.copy()
+        env.update({"DEBIAN_FRONTEND": "noninteractive"})
+        for command in [
+            ["apt-get", "update", "-o", "Acquire::Retries=3"],
+            [
+                "apt-get",
+                "-y",
+                "--no-remove",
+                "-o",
+                "Dpkg::Options::=--force-confdef",
+                "-o",
+                "Dpkg::Options::=--force-confold",
+                "install",
+                "tor",
+            ],
+        ]:
+            if subprocess.call(command, env=env) != 0:
+                raise YunohostError("domain_onion_tor_install_failed")
+
+    content = torrc.read_text() if torrc.exists() else ""
+    outside = content
+    for i, j in reversed(_tor_block_spans(content)):
+        outside = outside[:i] + outside[j:]
+    foreign_hs = any(
+        line.strip().rstrip("/") == f"HiddenServiceDir {hs_dir}"
+        for line in outside.splitlines()
+        if not line.strip().startswith("#")
+    )
+    if foreign_hs:
+        raise YunohostValidationError("domain_onion_tor_conflict", dir=hs_dir)
+    span = _tor_block_span(content, hs_dir)
+    if span:
+        content = content[: span[0]] + block + content[span[1] :]
+    else:
+        content = (
+            f"{content.rstrip()}\n\n{block}\n" if content.strip() else f"{block}\n"
+        )
+    write_to_file(str(torrc), content)
+
+    unit = _tor_effective_unit()
+    _tor_enable_at_boot(unit)
+    if subprocess.run(["systemctl", "restart", unit]).returncode != 0:
+        raise YunohostError("domain_onion_tor_restart_failed", unit=unit)
+
+    for _ in range(120):
+        if hostname_file.is_file():
+            break
+        time.sleep(1)
+    else:
+        raise YunohostError("domain_onion_hostname_timeout", unit=unit)
+
+    onion = hostname_file.read_text().strip()
+    if not re.fullmatch(r"[a-z2-7]{56}\.onion", onion):
+        raise YunohostError("domain_onion_hostname_timeout", unit=unit)
+
+    operation_logger.related_to.append(("domain", onion))
+    operation_logger.flush()
+
+    domain_add(onion, ignore_dyndns=True, skip_tos=True)
+
+    return {
+        "domain": onion,
+        "warnings": [
+            m18n.n("domain_onion_warning_selfsigned"),
+            m18n.n("domain_onion_warning_backup", dir=hs_dir),
+            m18n.n("domain_onion_warning_correlation"),
+        ],
+    }

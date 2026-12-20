@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+#
+# Copyright (c) 2024 YunoHost Contributors
+#
+# This file is part of YunoHost (see https://yunohost.org)
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as
+# published by the Free Software Foundation, either version 3 of the
+# License, or (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <http://www.gnu.org/licenses/>.
+#
+
+# Exit hook on subcommand error or unset variable
+set -eu
+
+backup_dir="$1/conf/tor"
+
+[ -d "$backup_dir" ] || exit 0
+
+if ! getent passwd debian-tor >/dev/null; then
+    echo "WARNING: the tor package is not installed: hidden service keys and torrc were not restored, previously issued .onion addresses are unreachable" >&2
+    exit 0
+fi
+
+for d in "$backup_dir"/*/; do
+    [ -d "$d" ] || continue
+    name=$(basename "$d")
+    [ -f "${d}hostname" ] || continue
+    mkdir -p "/var/lib/tor/$name"
+    cp -a "${d}." "/var/lib/tor/$name/"
+    chown -R debian-tor:debian-tor "/var/lib/tor/$name"
+    chmod 700 "/var/lib/tor/$name"
+done
+
+if [ -f "$backup_dir/torrc" ]; then
+    cp -a "$backup_dir/torrc" /etc/tor/torrc
+fi
+
+systemctl restart tor@default 2>/dev/null || systemctl restart tor 2>/dev/null || true

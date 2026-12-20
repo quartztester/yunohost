@@ -579,6 +579,11 @@ domain:
                     help: If adding a subdomain of an already added domain, try to install a Let's Encrypt certificate
                     action: store_true
 
+        ### domain_add_onion()
+        add-onion:
+            action_help: Install and configure Tor, generate a v3 hidden service and add its .onion address as a domain
+            api: POST /domains/onion
+
         ### domain_remove()
         remove:
             action_help: Delete domains

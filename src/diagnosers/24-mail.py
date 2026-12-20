@@ -28,7 +28,7 @@ import dns.resolver
 from ..diagnosis import Diagnoser
 from ..domain import _get_maindomain, domain_list
 from ..settings import settings_get
-from ..utils.dns import dig
+from ..utils.dns import dig, is_special_use_tld
 from ..utils.file_utils import read_yaml
 from ..utils.mail import get_pending_mails_nb
 
@@ -44,7 +44,11 @@ class MyDiagnoser(Diagnoser):
 
     def run(self):
         self.ehlo_domain = _get_maindomain().lower()
-        self.mail_domains = domain_list()["domains"]
+        self.mail_domains = [
+            domain
+            for domain in domain_list()["domains"]
+            if not is_special_use_tld(domain)
+        ]
         self.ipversions, self.ips = self.get_ips_checked()
 
         # TODO Is a A/AAAA and MX Record ?
