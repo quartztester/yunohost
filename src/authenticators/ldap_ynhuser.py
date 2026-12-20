@@ -18,48 +18,18 @@
 # along with this program. If not, see <http://www.gnu.org/licenses/>.
 #
 
-import base64
-import hashlib
 import logging
-import os
-import time
 from collections.abc import Mapping
-from functools import cache
 from pathlib import Path
 from typing import Any
 
-import jwt
-import ldap
-import ldap.filter
-import ldap.sasl
-from cryptography.hazmat.backends import default_backend
-from cryptography.hazmat.primitives import padding
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-from moulinette import m18n
 from moulinette.authentication import BaseAuthenticator
 
-from ..utils.error import YunohostAuthenticationError, YunohostError
+from ..utils.error import YunohostAuthenticationError
 from ..utils.file_utils import read_json
 from ..utils.ldap import _get_ldap_interface
-from ..utils.misc import random_ascii
 
 logger = logging.getLogger("yunohostportal.authenticators.ldap_ynhuser")
-
-SESSION_SECRET_PATH = Path("/etc/yunohost/.ssowat_cookie_secret")
-SESSION_FOLDER = Path("/var/cache/yunohost-portal/sessions")
-SESSION_VALIDITY = 3 * 24 * 3600  # 3 days
-
-
-@cache
-def SESSION_SECRET() -> str:
-    # Only load this once actually requested to avoid boring issues like
-    # "secret doesnt exists yet" (before postinstall) and therefore service
-    # miserably fail to start
-    return SESSION_SECRET_PATH.read_text().strip()
-
-
-URI = "ldap://localhost:389"
-USERDN = "uid={username},ou=users,dc=yunohost,dc=org"
 
 # Cache on-disk settings to RAM for faster access
 DOMAIN_USER_ACL_DICT: dict[str, dict[str, Any]] = {}
@@ -141,232 +111,37 @@ def user_is_allowed_on_domain(user: str, domain: str) -> bool:
         return False
 
 
-# We want to save the password in the cookie, but we should do so in an encrypted fashion
-# This is needed because the SSO later needs to possibly inject the Basic Auth header
-# which includes the user's password
-# It's also needed because we need to be able to open LDAP sessions, authenticated as the user,
-# which requires the user's password
-#
-# To do so, we use AES-256-CBC. As it's a block encryption algorithm, it requires an IV,
-# which we need to keep around for decryption on SSOwat'side.
-#
-# SESSION_SECRET is used as the encryption key, which implies it must be exactly 32-char long (256/8)
-#
-# The result is a string formatted as <password_enc_b64>|<iv_b64>
-# For example: ctl8kk5GevYdaA5VZ2S88Q==|yTAzCx0Gd1+MCit4EQl9lA==
-def encrypt(data: str) -> str:
-    alg = algorithms.AES(SESSION_SECRET().encode())
-    iv = os.urandom(int(alg.block_size / 8))
-
-    E = Cipher(alg, modes.CBC(iv), default_backend()).encryptor()
-    p = padding.PKCS7(alg.block_size).padder()
-    data_padded = p.update(data.encode()) + p.finalize()
-    data_enc = E.update(data_padded) + E.finalize()
-    data_enc_b64 = base64.b64encode(data_enc).decode()
-    iv_b64 = base64.b64encode(iv).decode()
-    return data_enc_b64 + "|" + iv_b64
-
-
-def decrypt(data_enc_and_iv_b64: str) -> str:
-    data_enc_b64, iv_b64 = data_enc_and_iv_b64.split("|")
-    data_enc = base64.b64decode(data_enc_b64)
-    iv = base64.b64decode(iv_b64)
-
-    alg = algorithms.AES(SESSION_SECRET().encode())
-    D = Cipher(alg, modes.CBC(iv), default_backend()).decryptor()
-    p = padding.PKCS7(alg.block_size).unpadder()
-    data_padded = D.update(data_enc)
-    data: bytes = p.update(data_padded) + p.finalize()
-    return data.decode()
-
-
-def short_hash(data: str) -> str:
-    return hashlib.shake_256(data.encode()).hexdigest(20)
-
-
 class Authenticator(BaseAuthenticator):  # type: ignore
     name = "ldap_ynhuser"
 
     def _authenticate_credentials(
         self, credentials: str | None = None
     ) -> dict[str, str]:
-        from bottle import request
-
-        if credentials is None:
-            raise YunohostError("invalid_credentials")
-
-        try:
-            username, password = credentials.split(":", 1)
-        except ValueError:
-            raise YunohostError("invalid_credentials")
-
-        username = ldap.filter.escape_filter_chars(username)
-        # Search username, if user give a mail instead
-        if "@" in username:
-            user = _get_ldap_interface().search("ou=users", f"mail={username}", ["uid"])
-            if len(user) != 0:
-                username = user[0]["uid"][0]
-
-        def _reconnect() -> ldap.ldapobject.SimpleLDAPObject:
-            con = ldap.ldapobject.ReconnectLDAPObject(URI, retry_max=2, retry_delay=0.5)
-            con.simple_bind_s(USERDN.format(username=username), password)
-            return con
-
-        try:
-            con = _reconnect()
-        except ldap.INVALID_CREDENTIALS:
-            # FIXME FIXME FIXME : this should be properly logged and caught by Fail2ban ! !  ! ! ! ! !
-            raise YunohostError("invalid_password")
-        except ldap.SERVER_DOWN:
-            logger.warning(m18n.n("ldap_server_down"))
-
-        # Check that we are indeed logged in with the expected identity
-        try:
-            # whoami_s return dn:..., then delete these 3 characters
-            who = con.whoami_s()[3:]
-        except Exception as e:
-            logger.warning("Error during ldap authentication process: %s", e)
-            raise
-        else:
-            if who != USERDN.format(username=username):
-                raise YunohostError(
-                    "Not logged with the appropriate identity ?!",
-                    raw_msg=True,
-                )
-        finally:
-            # Free the connection, we don't really need it to keep it open as the point is only to check authentication...
-            if con:
-                con.unbind_s()
-
-            ldap_user_infos = _get_ldap_interface().search(
-                "ou=users", f"uid={username}", attrs=["cn", "mail"]
-            )[0]
-
-        if not user_is_allowed_on_domain(username, request.get_header("host")):
-            raise YunohostAuthenticationError("unable_authenticate")
-
-        return {
-            "user": username,
-            "pwd": encrypt(password),
-            "email": ldap_user_infos["mail"][0],
-            "fullname": ldap_user_infos["cn"][0],
-        }
+        raise YunohostAuthenticationError("unable_authenticate")
 
     def set_session_cookie(self, infos: dict[str, Any]) -> None:
-        from bottle import request, response
+        pass
 
-        assert isinstance(infos, dict)
-        assert "user" in infos
-        assert "pwd" in infos
-        assert "email" in infos
-        assert "fullname" in infos
+    def get_session_cookie(self) -> Mapping[str, Any]:
+        from bottle import request
 
-        # Create a session id, built as <user_hash> + some random ascii
-        # Prefixing with the user hash is meant to provide the ability to invalidate all this user's session
-        # (eg because the user gets deleted, or password gets changed)
-        # User hashing not really meant for security, just to sort of anonymize/pseudonymize the session file name
-        infos["id"] = short_hash(infos["user"]) + random_ascii(20)
-        infos["host"] = request.get_header("host")
+        username = request.get_header("Ynh-User")
+        host = request.get_header("host")
 
-        is_dev = Path("/etc/yunohost/.portal-api-allowed-cors-origins").exists()
-
-        response.set_cookie(
-            "yunohost.portal",
-            jwt.encode(infos, SESSION_SECRET(), algorithm="HS256"),
-            secure=True,
-            httponly=True,
-            path="/",
-            samesite="lax" if not is_dev else None,
-            domain=f".{request.get_header('host')}",
-            max_age=SESSION_VALIDITY
-            - 600,  # remove 1 minute such that cookie expires on the browser slightly sooner on browser side, just to help desimbuigate edge case near the expiration limit
-        )
-
-        # Create the session file (expiration mechanism)
-        session_file = SESSION_FOLDER / infos["id"]
-        session_file.touch(exist_ok=True)
-
-    def get_session_cookie(self, decrypt_pwd: bool = False) -> Mapping[str, Any]:
-        from bottle import request, response
-
-        try:
-            token = request.get_cookie("yunohost.portal", default="").encode()
-            infos = jwt.decode(
-                token,
-                SESSION_SECRET(),
-                algorithms="HS256",
-                options={"require": ["id", "host", "user", "pwd"]},
-            )
-        except Exception:
+        if not username:
             raise YunohostAuthenticationError("unable_authenticate")
 
-        if not infos:
+        if not user_is_allowed_on_domain(username, host):
             raise YunohostAuthenticationError("unable_authenticate")
 
-        if infos["host"] != request.get_header("host"):
-            raise YunohostAuthenticationError("unable_authenticate")
-
-        if not user_is_allowed_on_domain(infos["user"], infos["host"]):
-            raise YunohostAuthenticationError("unable_authenticate")
-
-        self.purge_expired_session_files()
-        session_file = SESSION_FOLDER / infos["id"]
-        if not session_file.exists():
-            response.delete_cookie("yunohost.portal", path="/")
-            raise YunohostAuthenticationError("session_expired")
-
-        # Otherwise, we 'touch' the file to extend the validity
-        session_file.touch(exist_ok=True)
-
-        is_dev = Path("/etc/yunohost/.portal-api-allowed-cors-origins").exists()
-
-        # We also re-set the cookie such that validity is also extended on browser side
-        response.set_cookie(
-            "yunohost.portal",
-            request.get_cookie(
-                "yunohost.portal"
-            ),  # Reuse the same token to avoid recomputing stuff (saves a bit of CPU / delay I suppose?)
-            secure=True,
-            httponly=True,
-            path="/",
-            samesite="lax" if not is_dev else None,
-            domain=f".{request.get_header('host')}",
-            max_age=SESSION_VALIDITY
-            - 600,  # remove 1 minute such that cookie expires on the browser slightly sooner on browser side, just to help desimbuigate edge case near the expiration limit
-        )
-
-        if decrypt_pwd:
-            infos["pwd"] = decrypt(infos["pwd"])
-
-        return infos  # type: ignore
+        return {"user": username, "host": host}
 
     def delete_session_cookie(self) -> None:
-        from bottle import response
-
-        try:
-            infos = self.get_session_cookie()
-            session_file = SESSION_FOLDER / infos["id"]
-            session_file.unlink()
-        except Exception as e:
-            logger.debug(
-                f"User logged out, but failed to properly invalidate the session : {e}"
-            )
-
-        response.delete_cookie("yunohost.portal", path="/")
+        pass
 
     def purge_expired_session_files(self) -> None:
-        for session_file in SESSION_FOLDER.iterdir():
-            print(session_file.stat().st_mtime - time.time())
-            if abs(session_file.stat().st_mtime - time.time()) > SESSION_VALIDITY:
-                try:
-                    session_file.unlink()
-                except Exception as e:
-                    logger.debug(f"Failed to delete session file {session_file} ? {e}")
+        pass
 
     @staticmethod
     def invalidate_all_sessions_for_user(user: str) -> None:
-        for file in SESSION_FOLDER.glob(f"{short_hash(user)}*"):
-            try:
-                file.unlink()
-            except Exception as e:
-                logger.debug(f"Failed to delete session file {file} ? {e}")
+        pass

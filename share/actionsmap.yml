@@ -2006,6 +2006,11 @@ tools:
                     full: --force
                     action: store_true
 
+        ### tools_authelia_conf()
+        authelia-conf:
+            action_help: Regenerate the Authelia configuration from the current permission map
+            api: PUT /autheliaconf
+
         ### tools_regen_conf()
         regen-conf:
             action_help: Regenerate the configuration file(s)

@@ -20,13 +20,13 @@
 
 import os
 import time
+from collections.abc import Iterator
 from logging import getLogger
 from pathlib import Path
 from shutil import rmtree
 from typing import (
     TYPE_CHECKING,
     Any,
-    Iterator,
     Literal,
     NotRequired,
     Required,
@@ -2134,6 +2134,10 @@ def app_ssowatconf() -> None:
                 setting_file.unlink()
 
     logger.debug(m18n.n("ssowat_conf_generated"))
+
+    from .authelia import regenerate_authelia_config
+
+    regenerate_authelia_config()
 
 
 @is_flash_unit_operation()

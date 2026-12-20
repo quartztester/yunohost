@@ -24,6 +24,8 @@ location = /yunohost/api/error/502 {
     internal;
 }
 
+{%- if use_authelia != "True" %}
+
 location /yunohost/portalapi/ {
 
     proxy_read_timeout 30s;
@@ -36,6 +38,7 @@ location /yunohost/portalapi/ {
     # Custom 502 error page
     error_page 502 /yunohost/portalapi/error/502;
 }
+{%- endif %}
 
 
 # Yunohost admin output complete 502 error page, so use only plain text.
